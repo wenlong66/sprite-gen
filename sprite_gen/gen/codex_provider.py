@@ -30,6 +30,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +55,79 @@ AUTH_SOURCE_API_KEY = "codex-api-key"  # signed in with an API key: billed per c
 LOGIN_PROBE_TIMEOUT_SECONDS = 15
 BINARY = "codex"
 LOGIN_HINT = "`codex login` signs your ChatGPT subscription in"
+
+# The driver: the model the `codex exec` session of a generation runs on (docs/gen.md, "The codex driver model").
+# image_gen draws the picture; the session only calls it once, so it runs on a light model, named on every call over
+# the login's own config.toml. Measured on three requests (plain, --ref, --transparent): gpt-6.1-terra at low called
+# image_gen once in each and took as long as a heavier model. At low it also passed image_gen the prompt without its
+# last line in 2 of 6 calls, so it runs at medium. `--model` names another model for one call; `sprite-gen defaults
+# save --codex-model / --codex-effort` saves one. The order: `--model`, the saved one, these. A driver that cannot
+# run fails naming it: nothing falls back to codex's own default.
+DRIVER_MODEL = "gpt-6.1-terra"
+DRIVER_EFFORT = "medium"
+# The efforts the saved setting takes, the levels codex lists for its models (`low` is on every one). The value is
+# written into `-c model_reasoning_effort="…"`, so only these are taken.
+DRIVER_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Their keys among the settings every profile shares (`workflow.preferences`, `general`; `workflow.catalog`).
+DRIVER_MODEL_SETTING = "codex_model"
+DRIVER_EFFORT_SETTING = "codex_effort"
+DRIVER_FROM_FLAG, DRIVER_FROM_SAVED, DRIVER_FROM_BUILT_IN = "--model", "saved", "built-in"
+# What a model id may be: it is passed to `codex exec --model` as one argument.
+DRIVER_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+
+
+@dataclass(frozen=True)
+class Driver:
+    """The model and effort a generation's `codex exec` runs on, and where each came from (`DRIVER_FROM_*`)."""
+
+    model: str
+    effort: str
+    model_from: str
+    effort_from: str
+
+    def report(self) -> dict[str, str]:
+        return {"model": self.model, "effort": self.effort, "model_from": self.model_from,
+                "effort_from": self.effort_from}
+
+    def words(self) -> str:
+        return f"driver model {self.model!r} ({self.model_from}) at {self.effort} effort ({self.effort_from})"
+
+
+def driver_from(general: dict, model: str | None = None) -> Driver:
+    """The driver for `model` (`--model`, None when not given) over the saved settings `general`: `--model`, then the
+    saved one, then DRIVER_MODEL; the effort is the saved one, then DRIVER_EFFORT."""
+    saved_model, saved_effort = general.get(DRIVER_MODEL_SETTING), general.get(DRIVER_EFFORT_SETTING)
+    if model:
+        chosen, model_from = model, DRIVER_FROM_FLAG
+    elif saved_model:
+        chosen, model_from = saved_model, DRIVER_FROM_SAVED
+    else:
+        chosen, model_from = DRIVER_MODEL, DRIVER_FROM_BUILT_IN
+    if saved_effort:
+        return Driver(chosen, saved_effort, model_from, DRIVER_FROM_SAVED)
+    return Driver(chosen, DRIVER_EFFORT, model_from, DRIVER_FROM_BUILT_IN)
+
+
+def resolve_driver(model: str | None = None) -> Driver:
+    """`driver_from` over the saved settings. A settings file that cannot be read stops the call: a driver saved in
+    it is not replaced by the built-in one in silence."""
+    # The settings owner imports this package (its catalog names these keys), so it is imported here.
+    from sprite_gen.workflow.preferences import read_settings
+
+    try:
+        general = read_settings()["general"]
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"codex driver: cannot read the saved one: {exc}") from exc
+    return driver_from(general, model)
+
+
+def driver_refused(said: list[str], model: str) -> str | None:
+    """The first of what codex said (`_extract_stream_errors`) that refuses the driver model by name, or None. codex
+    0.169.1 says "The '<model>' model is not supported when using Codex with a ChatGPT account." and exits 1."""
+    quoted = (f"'{model}'", f"`{model}`", f'"{model}"')
+    return next((message for message in said if any(name in message for name in quoted)
+                 and any(words in message.lower() for words in ("not supported", "does not exist", "not found"))),
+                None)
 
 
 # What `codex exec` says when the codex usage of the account behind it is used up (2026-10-16, codex-rs source at
@@ -164,6 +238,24 @@ _NATIVE_ALPHA_INSTRUCTION = (
     "background 를 요청하고 생성된 알파를 그대로 보존해라. 체커보드 무늬·흰색·단색 배경을 "
     "그림으로 그려 넣는 것은 금지다."
 )
+# The caller's prompt sits between these two markers, and the driver is told to pass the text between them to
+# image_gen as it is, its last line included: a driver left to it can drop the last line or write a line again.
+_PROMPT_BEGIN = "<<<프롬프트 시작>>>"
+_PROMPT_END = "<<<프롬프트 끝>>>"
+
+# What the driver passed to image_gen, set against the prompt asked for (`extra.prompt_passed`; docs/gen.md, "The
+# codex driver model"). codex 0.169.1 runs the session's tools through its `exec` tool: the driver writes JavaScript
+# that calls `tools.image_gen__imagegen({prompt: "…", …})`, and the rollout keeps that code as a `custom_tool_call`
+# named `exec` (`input`). The prompt passed is the `prompt` of that call's object, read when it is one string
+# literal; other code (a variable, a joined string, a template with `${…}`, a comment) is not guessed at and the
+# verdict is unknown. It is read from the record, never asked of the model.
+PASSED_SAME, PASSED_DIFFERS, PASSED_UNKNOWN = "same", "differs", "unknown"
+_EXEC_TOOL = "exec"
+_IMAGE_GEN_CALL_RE = re.compile(r"\btools\s*\.\s*image_gen__\w+\s*\(\s*\{")
+_JS_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
+_JS_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
+_JS_QUOTES = ("\"", "'", "`")
+_JS_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f", "v": "\v"}
 
 
 @dataclass(frozen=True)
@@ -329,6 +421,161 @@ def _collect_inline_results(rollout: Path) -> list[InlineResult]:
     return results
 
 
+@dataclass(frozen=True)
+class PassedPrompt:
+    """What the driver passed to image_gen set against the prompt asked for: `verdict` (`PASSED_*`), both lengths in
+    characters with the surrounding whitespace aside, and why it is unknown (`reason`)."""
+
+    verdict: str
+    asked_chars: int
+    passed_chars: int | None = None
+    reason: str | None = None
+
+    def report(self) -> dict:
+        return {"verdict": self.verdict, "asked_chars": self.asked_chars, "passed_chars": self.passed_chars,
+                **({"reason": self.reason} if self.reason else {})}
+
+
+def passed_prompt(asked: str, passed: list[str | None], *, tool: str = "image_gen") -> PassedPrompt:
+    """The verdict on the last call of `tool` in `passed` (`_passed_prompts`), whose picture is the one kept: the
+    same text as `asked` (surrounding whitespace aside), other text, or unknown when the record does not hold it."""
+    asked = asked.strip()
+    if not passed:
+        return PassedPrompt(PASSED_UNKNOWN, len(asked), reason=f"no {tool} call in the session record")
+    if passed[-1] is None:
+        return PassedPrompt(PASSED_UNKNOWN, len(asked),
+                            reason=f"the {tool} call's prompt is not one string literal in the session record")
+    last = passed[-1].strip()
+    return PassedPrompt(PASSED_SAME if last == asked else PASSED_DIFFERS, len(asked), len(last))
+
+
+def _passed_prompts(rollout: Path) -> list[str | None]:
+    """The `prompt` of each image_gen call the driver's `exec` code makes in `rollout`, in order; None where it is
+    not one string literal."""
+    passed: list[str | None] = []
+    with rollout.open(encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            payload = record.get("payload") if isinstance(record, dict) else None
+            if (not isinstance(payload, dict) or payload.get("type") != "custom_tool_call"
+                    or payload.get("name") != _EXEC_TOOL or not isinstance(payload.get("input"), str)):
+                continue
+            code = payload["input"]
+            passed += [_object_prompt(code, call.end() - 1) for call in _IMAGE_GEN_CALL_RE.finditer(code)]
+    return passed
+
+
+def _skip_space(code: str, i: int) -> int:
+    while i < len(code) and code[i].isspace():
+        i += 1
+    return i
+
+
+def _object_prompt(code: str, at: int) -> str | None:
+    """The `prompt` of the JavaScript object literal opening at `code[at]` ("{") when its value is one string literal,
+    else None: no such key, a value that is not a literal alone, a comment, or code this does not read."""
+    depth, i, key_next = 1, at + 1, True
+    while i < len(code):
+        ch = code[i]
+        if ch.isspace():
+            i += 1
+        elif depth == 1 and key_next:
+            if ch in _JS_QUOTES:
+                key, i = _js_string(code, i)
+            else:
+                name = _JS_IDENT_RE.match(code, i)
+                key, i = (name.group(), name.end()) if name else (None, i)
+            i = _skip_space(code, i)
+            if key is None or code[i:i + 1] != ":":
+                return None
+            i = _skip_space(code, i + 1)
+            if key == "prompt":
+                if i >= len(code) or code[i] not in _JS_QUOTES:
+                    return None
+                value, i = _js_string(code, i)
+                i = _skip_space(code, i)
+                return value if i < len(code) and code[i] in ",}" else None
+            key_next = False
+        elif ch in _JS_QUOTES:
+            skipped, i = _js_string(code, i)
+            if skipped is None:
+                return None
+        elif ch == "/":
+            return None  # a comment or a regular expression
+        else:
+            if ch in "{[(":
+                depth += 1
+            elif ch in "}])":
+                depth -= 1
+                if depth == 0:
+                    return None  # the object ended with no prompt
+            elif ch == "," and depth == 1:
+                key_next = True
+            i += 1
+    return None
+
+
+def _js_string(code: str, at: int) -> tuple[str | None, int]:
+    """The value of the JavaScript string literal opening at `code[at]` (a quote or a backtick) and the index after
+    it; None for a template with `${…}`, an escape this does not read, a lone surrogate, or no closing quote."""
+    quote, i, out = code[at], at + 1, []
+    while i < len(code):
+        ch = code[i]
+        if ch == quote:
+            try:
+                return "".join(out).encode("utf-16", "surrogatepass").decode("utf-16"), i + 1
+            except UnicodeDecodeError:
+                return None, i + 1
+        if ch == "\\":
+            value, i = _js_escape(code, i + 1)
+            if value is None:
+                return None, i
+            out.append(value)
+        elif quote == "`" and code.startswith("${", i):
+            return None, i
+        elif quote == "`" and ch == "\r":  # a template reads CR LF and CR as LF
+            out.append("\n")
+            i += 2 if code.startswith("\r\n", i) else 1
+        elif quote != "`" and ch in "\r\n":
+            return None, i  # a line break inside a quoted string is not JavaScript
+        else:
+            out.append(ch)
+            i += 1
+    return None, i
+
+
+def _js_escape(code: str, i: int) -> tuple[str | None, int]:
+    """What the escape after a backslash (`code[i]` on) stands for and the index after it; None where it is not read
+    (a legacy octal escape, a malformed one, nothing after the backslash)."""
+    ch = code[i:i + 1]
+    if ch in _JS_ESCAPES:
+        return _JS_ESCAPES[ch], i + 1
+    if ch == "0" and not code[i + 1:i + 2].isdigit():
+        return "\0", i + 1
+    if ch == "x":
+        digits = code[i + 1:i + 3]
+        return (chr(int(digits, 16)), i + 3) if len(digits) == 2 and _JS_HEX_RE.fullmatch(digits) else (None, i)
+    if ch == "u":
+        if code.startswith("{", i + 1):
+            end = code.find("}", i + 2)
+            digits = code[i + 2:end] if end != -1 else ""
+            if 1 <= len(digits) <= 6 and _JS_HEX_RE.fullmatch(digits) and int(digits, 16) <= 0x10FFFF:
+                return chr(int(digits, 16)), end + 1
+            return None, i
+        digits = code[i + 1:i + 5]
+        return (chr(int(digits, 16)), i + 5) if len(digits) == 4 and _JS_HEX_RE.fullmatch(digits) else (None, i)
+    if ch == "\r":  # a backslash before a line break continues the line
+        return "", i + (2 if code.startswith("\r\n", i) else 1)
+    if ch in ("\n", " ", " "):
+        return "", i + 1
+    if not ch or ch in "0123456789":
+        return None, i
+    return ch, i + 1
+
+
 def _decode_png(b64: str, dest: Path) -> None:
     raw = base64.b64decode(b64)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -339,42 +586,61 @@ def _decode_png(b64: str, dest: Path) -> None:
 def _build_prompt(user_prompt: str, *, native_alpha: bool = False) -> str:
     """Wrap the caller's prompt in the transport-level skill trigger.
 
-    The sprite-request prompt is the caller's SSoT and is passed through verbatim;
-    this adapter is the one place that owns the codex invocation contract. With
-    `native_alpha` the transport also carries the transparent-background request
+    The sprite-request prompt is the caller's SSoT and is passed through verbatim,
+    between `_PROMPT_BEGIN` and `_PROMPT_END`, and the driver is told to hand
+    image_gen the text between them as it is, its last line included; whether it
+    did is read from the session record (`passed_prompt`). This adapter is the one
+    place that owns the codex invocation contract. With `native_alpha` the
+    transport also carries the transparent-background request
     (`_NATIVE_ALPHA_INSTRUCTION`) — that is how image_gen is told to return alpha.
     """
     alpha_line = f"{_NATIVE_ALPHA_INSTRUCTION}\n" if native_alpha else ""
     return (
         f"{_SKILL_TRIGGER} 스킬로 built-in image_gen 도구를 정확히 1번 호출해서 "
-        "다음 프롬프트의 이미지 1장만 생성해줘.\n"
+        "아래 프롬프트의 이미지 1장만 생성해줘.\n"
+        f"image_gen 의 prompt 에는 아래 {_PROMPT_BEGIN} 와 {_PROMPT_END} 표시 사이의 글을 "
+        "한 글자도 더하거나 빼지 말고 그대로 넘겨라(마지막 줄 포함). 고쳐 쓰기·줄이기·덧붙이기 전부 금지.\n"
         "미리보기 전용이라 생성된 파일은 기본 경로에 그대로 두면 된다.\n"
         "파일 저장·이동·복사·셸 명령·코드 작성·경로 보고 전부 금지. 생성만 하고 끝.\n"
         f"{alpha_line}\n"
-        "프롬프트:\n"
+        f"{_PROMPT_BEGIN}\n"
         f"{user_prompt}\n"
+        f"{_PROMPT_END}\n"
     )
 
 
-def _no_image_records_message(rollout: Path, codex_home: Path) -> str:
+def _no_image_records_message(rollout: Path, codex_home: Path, driver: Driver) -> str:
     """State an empty rollout as a capability failure, not a list of guesses.
 
-    Built-in image generation is a capability of the account behind the active
-    Codex state root. When the session is not offered the tool, it cannot be
-    talked into it: not by the prompt, not by the model, and not by a config
-    toggle. The only remedy is to run against a state root whose account provides
-    it, so that is what this message says.
+    Built-in image generation is offered by the account behind the active Codex
+    state root, on the models that carry it. When the session is not offered the
+    tool, it cannot be talked into it: not by the prompt and not by a config
+    toggle. The remedies are a driver model that carries it and a state root whose
+    account provides it, so that is what this message says.
     """
     return (
         "codex-gen: the built-in image_gen tool never ran in this codex session — "
         f"zero {' / '.join((*_RESULT_TYPES, _IMAGE_GEN_EXTENSION_KIND))} records in {rollout}\n"
         f"  the prompt carries the official {_SKILL_TRIGGER} skill trigger, so the tool was "
         "not offered to the session rather than merely not chosen.\n"
-        f"  the account behind this Codex state root ({codex_home}) does not provide the "
-        "built-in image_gen capability.\n"
-        "  select a Codex state root whose account provides it (`codex login status`), or "
-        "generate with another provider. A config feature toggle does not grant it."
+        f"  the session ran on the {driver.words()}; a model that does not carry image_gen "
+        f"ends the same way: name another with --model (the built-in driver is {DRIVER_MODEL!r}).\n"
+        f"  on a driver that carries it, the account behind this Codex state root ({codex_home}) "
+        "does not provide the built-in image_gen capability: select a Codex state root whose "
+        "account provides it (`codex login status`), or generate with another provider. A config "
+        "feature toggle does not grant it."
     )
+
+
+def _driver_refused_message(driver: Driver, said: str) -> str:
+    to_change = {DRIVER_FROM_FLAG: "drop --model or name another",
+                 DRIVER_FROM_SAVED: "save another with `sprite-gen defaults save --codex-model MODEL`, clear the "
+                                    "saved one with `sprite-gen defaults clear --setting codex_model`, or name one "
+                                    "with --model",
+                 DRIVER_FROM_BUILT_IN: "name one with --model, or save one with `sprite-gen defaults save "
+                                       "--codex-model MODEL`"}[driver.model_from]
+    return (f"codex-gen: codex did not run the {driver.words()}: {said}\n"
+            f"  nothing fell back to codex's own default model; {to_change}.")
 
 
 class CodexProvider:
@@ -387,8 +653,8 @@ class CodexProvider:
         self.keep_session = keep_session
 
     def inspect_facing(self, path: Path, workdir: Path) -> tuple[str, dict]:
-        from .facing_vision import codex_inspect
-        return codex_inspect(path, workdir)
+        from .facing_vision import CODEX_READ_EFFORT, CODEX_READ_MODEL, codex_inspect
+        return codex_inspect(path, workdir, model=CODEX_READ_MODEL, effort=CODEX_READ_EFFORT)
 
     def inspect_image(self, path: Path, workdir: Path, prompt: str, *, label: str = "vision check") -> tuple[str, dict]:
         from .facing_vision import CODEX_READ_EFFORT, CODEX_READ_MODEL, codex_inspect
@@ -416,6 +682,7 @@ class CodexProvider:
         login = codex_login()
         if login.source is None:
             raise SystemExit(f"codex-gen: {login.reason}; {LOGIN_HINT}")
+        driver = resolve_driver(request.model)
         announce_codex_billing(login)
         sessions_root = codex_home / "sessions"
         preexisting_rollouts = set(_rollout_files(sessions_root))
@@ -437,9 +704,12 @@ class CodexProvider:
             str(gen_dir),
             "-C",
             str(workdir),
+            # before the image list, which takes every path after it
+            "--model",
+            driver.model,
+            "-c",
+            f'model_reasoning_effort="{driver.effort}"',
         ]
-        if request.model:
-            cmd += ["--model", request.model]
         for ref in request.refs:
             cmd += ["-i", str(Path(ref).expanduser().resolve())]
         cmd += ["-", ]
@@ -466,9 +736,12 @@ class CodexProvider:
             stream_errors = _extract_stream_errors(stdout)
             tail = (completed.stderr or "").strip().splitlines()[-20:]
             detail = "\n".join(stream_errors + tail).strip() or "(no error detail on stdout/stderr)"
-            message = f"codex-gen: codex exec exited {completed.returncode}\n{detail}"
+            message = f"codex-gen: codex exec exited {completed.returncode} on the {driver.words()}\n{detail}"
             said = usage_limit(stream_errors)
-            raise CodexUsageLimit(message, said) if said else SystemExit(message)
+            if said:
+                raise CodexUsageLimit(message, said)
+            refused = driver_refused(stream_errors, driver.model)
+            raise SystemExit(_driver_refused_message(driver, refused) if refused else message)
 
         session_id = _parse_session_id(stdout)
         if not session_id:
@@ -483,9 +756,14 @@ class CodexProvider:
         )
         results = _collect_inline_results(rollout)
         if not results:
-            raise SystemExit(_no_image_records_message(rollout, codex_home))
+            raise SystemExit(_no_image_records_message(rollout, codex_home, driver))
         final = results[-1]
         _decode_png(final.result, request.raw)
+        passed = passed_prompt(request.prompt, _passed_prompts(rollout))
+        if passed.verdict == PASSED_DIFFERS:
+            # The image is kept: it is drawn from what was passed, and the report says so (`extra.prompt_passed`).
+            print(f"[gen] codex: the driver passed image_gen other text than the prompt ({passed.asked_chars} "
+                  f"characters asked, {passed.passed_chars} passed); the image is kept", file=sys.stderr, flush=True)
 
         if not self.keep_session:
             try:
@@ -496,11 +774,13 @@ class CodexProvider:
         return ProviderRun(
             provider=self.name,
             elapsed_seconds=elapsed,
-            model=request.model,
+            model=driver.model,
             session_id=session_id,
             extra={
                 "auth_source": login.source,
+                "driver": driver.report(),
                 "inline_results": len(results),
+                "prompt_passed": passed.report(),
                 "rollout_cleaned": not self.keep_session,
                 # codex's own claim about the output; the orchestrator measures
                 # the real alpha and publishes that, not this flag.

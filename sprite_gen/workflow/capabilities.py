@@ -5,7 +5,9 @@ Every verb and every argument is read off the CLI's own parser (`cli.COMMANDS` a
 or flag added there is listed with nothing else written. The one fact the parser does not hold is which providers
 a verb may call and be billed by (`PROVIDER_CALLS`). Beside the verbs: where each provider is by default and the
 variables that move it (`gen.address`), its API key's variable, and the variable that turns subscription logins
-off (`gen.base.logins_on`). Printed as one compact JSON line, so an agent reads it once instead of every `--help`.
+off (`gen.base.logins_on`). And the one setting it reads: the model a codex generation runs on with no `--model`
+(`codex_provider.resolve_driver`), beside the built-in one. Printed as one compact JSON line, so an agent reads it
+once instead of every `--help`.
 """
 from __future__ import annotations
 
@@ -15,34 +17,40 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import PurePath
 from typing import Any
 
-from sprite_gen.gen import address, anthropic_api, openai_provider, xai
+from sprite_gen.gen import address, anthropic_api, codex_provider, higgsfield, openai_provider, xai
 from sprite_gen.gen.base import LOGINS_ENV
+from sprite_gen.gen.video import clip_provider
 from sprite_gen.util.console import utf8_streams
 
 KIND = "sprite-gen-capabilities"
 
 # The providers each verb may call over HTTP (`address.PROVIDERS`); a verb not named calls none. `gen`, `gen-set`
-# and `logo` reach OpenAI by `--provider openai` and xAI by `--provider grok` (codex runs on its own login,
-# `base.logins_on`); `curation` reaches xAI by its reroll and in-between buttons (codex or grok); `video-set` makes
-# each clip with `video` and checks a side view's facing on Grok.
+# and `logo` reach OpenAI by `--provider openai`, xAI by `--provider grok` and Higgsfield's API by `--provider
+# higgsfield` on its key (codex, `agy` and the `higgsfield` CLI run on their own logins, `base.logins_on`); `curation`
+# reaches xAI by its reroll and in-between buttons (codex or grok); `video` and `video-resume` reach xAI, or
+# Higgsfield by `--provider higgsfield`; `video-set` makes each clip with `video` (`--video-provider`) and checks a
+# side view's facing on Grok. `video-extend` and `video-edit` are Grok's alone.
 PROVIDER_CALLS: dict[str, tuple[str, ...]] = {
-    "gen": (address.OPENAI, address.XAI),
-    "gen-set": (address.OPENAI, address.XAI),
-    "logo": (address.OPENAI, address.XAI),
+    "gen": (address.OPENAI, address.XAI, address.HIGGSFIELD),
+    "gen-set": (address.OPENAI, address.XAI, address.HIGGSFIELD),
+    "logo": (address.OPENAI, address.XAI, address.HIGGSFIELD),
     "pixel-draw": (address.ANTHROPIC,),
     "curation": (address.XAI,),
-    "video": (address.XAI,),
+    "video": (address.XAI, address.HIGGSFIELD),
     "video-extend": (address.XAI,),
     "video-edit": (address.XAI,),
-    "video-resume": (address.XAI,),
-    "video-set": (address.XAI,),
+    "video-resume": (address.XAI, address.HIGGSFIELD),
+    "video-set": (address.XAI, address.HIGGSFIELD),
 }
 # Verbs that call a provider and buy nothing: `video-resume` polls and downloads a clip an earlier run bought.
 NO_PURCHASE = frozenset({"video-resume"})
 KEY_ENVS = {address.OPENAI: openai_provider.AUTH_ENV, address.XAI: xai.AUTH_ENV,
-            address.ANTHROPIC: anthropic_api.AUTH_ENV}
+            address.ANTHROPIC: anthropic_api.AUTH_ENV, address.HIGGSFIELD: higgsfield.CREDENTIALS_ENV}
+# A key that may also be given as two variables, its id and its secret: Higgsfield's `Key <id>:<secret>`.
+KEY_ENV_PAIRS = {address.HIGGSFIELD: (higgsfield.KEY_ID_ENV, higgsfield.KEY_SECRET_ENV)}
 # Argument types by name; any other is its parsing function's name without `_` and `parse_` (`_parse_grid`: grid).
-TYPES = {str: None, int: "int", float: "float"}
+# `clip_provider` only says why a name is not a choice: the value is text.
+TYPES = {str: None, clip_provider: None, int: "int", float: "float"}
 
 
 def _version() -> str:
@@ -140,9 +148,12 @@ def document() -> dict[str, Any]:
     return {
         "kind": KIND,
         "version": _version(),
-        "providers": {name: {"base_url_env": provider.env, "base_url": provider.default, "key_env": KEY_ENVS[name]}
+        "providers": {name: {"base_url_env": provider.env, "base_url": provider.default, "key_env": KEY_ENVS[name],
+                             **({"key_env_pair": list(KEY_ENV_PAIRS[name])} if name in KEY_ENV_PAIRS else {})}
                       for name, provider in address.PROVIDERS.items()},
         "logins_env": LOGINS_ENV,
+        "codex_driver": {**codex_provider.resolve_driver().report(),
+                         "built_in": {"model": codex_provider.DRIVER_MODEL, "effort": codex_provider.DRIVER_EFFORT}},
         "verbs": verbs,
     }
 

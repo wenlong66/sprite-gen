@@ -22,12 +22,18 @@ What holds, wherever RIFE runs (the binary on a GPU or on llvmpipe, `real_rife`;
   too.
 
 Each is many runs of RIFE at about 550 x 780 (padded to 640 x 896): minutes on a GPU, tens of minutes on llvmpipe or a
-CPU's PyTorch. So they are `slow`, run by `--full` (the lanes)."""
+CPU's PyTorch. So they are `slow`, run by `--full` (the lanes). Through the binary a cut is filled in three pieces, each
+a test of its own within the GPU lane's budget, split at cells the filling starts again at, and a test joins them and
+holds what the cut whole held (`PIECES`); the torch backend fills each cut whole. The feet test asks for frames between the pairs a cut was
+filled at, most of which filling the cut already made: what it reads of a frame the cut's test made (`DRAG_READ`) is
+read there and not made again."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -40,6 +46,7 @@ from sprite_gen.video import held_fill, legs, rife
 CUTS = Path(__file__).resolve().parents[1] / "fixtures" / "rife-cuts"
 # poses each cut must take with the default model: (at least, at most), None where only a floor is held
 BOUNDS = {"knight-walk": (40, None), "pip-run": (38, 40), "pip-jump": (66, 68)}
+FPS, OUT_FPS = 24, 60  # each cut is filled 24 -> 60 fps, as measured
 
 
 @lru_cache(maxsize=None)
@@ -86,23 +93,227 @@ def test_the_fixture_is_what_was_measured():
     assert measured["pip-jump"]["rife-v4.25"]["taken"] == measured["pip-jump"]["rife-v4.25-torch"]["taken"]
 
 
-@pytest.mark.slow
-@pytest.mark.timeout(5400)  # 450 to 550 runs of RIFE at 640 x 896: minutes on a GPU, tens of minutes on llvmpipe or a CPU
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("cut", sorted(BOUNDS))
-def test_a_public_cut_takes_as_many_poses_with_the_default_model_as_measured(request, monkeypatch, cut, backend):
-    """The cut filled 24 -> 60 fps by the default model: its poses within the cut's bounds (BOUNDS); Pip's jump takes the
-    cells PyTorch took from the published weights padded to 128."""
+# What the feet test reads of a frame (each drag's least kept share, `_drag_read`), by cut, backend and recorded key, kept
+# where the cut's test made that very frame while filling the cut: the default model's frame between the same two
+# pictures at that time, as the feet test would ask for it.
+DRAG_READ: dict[tuple[str, str, str], dict[str, float | None]] = {}
+
+
+def _reading_drags(interpolate: rife.Interpolate, frames: list[Image.Image], cut: str, backend: str) -> rife.Interpolate:
+    """`interpolate`, keeping in DRAG_READ what the feet test reads of each frame it makes at one of the cut's drag keys."""
+    keys = set(_record()[cut]["drag"]["keys"])
+    index = {id(im): k for k, im in enumerate(frames)}
+
+    def made(a: Image.Image, b: Image.Image, t: float) -> Image.Image:
+        frame = interpolate(a, b, t)
+        key = f"{index.get(id(a), -1):02d}-{index.get(id(b), -1):02d}-{t:.6f}"
+        # Kept only where RIFE was handed the very time the feet test hands it for that key: the torch backend takes it
+        # as a float32 (the binary to four places), so a time the key rounds (2/9 as 0.222222) is made again there.
+        if key in keys and np.float32(t) == np.float32(float(key.rsplit("-", 1)[1])):
+            DRAG_READ[(cut, backend, key)] = _drag_read(np.asarray(frame), a, b)
+        return frame
+
+    return made
+
+
+def _as_measured(cut: str, out: list[Image.Image], made: list[dict]) -> None:
+    """The cut filled 24 -> 60 fps (`out`, how each made cell was in `made`) as measured: its cells, its poses within the
+    cut's bounds (BOUNDS); Pip's jump takes the cells PyTorch took from the published weights padded to 128."""
     rec = _record()[cut]
-    interpolate = _interpolator(request, backend, monkeypatch)
-    out, record = held_fill.upsample(_frames(cut), interpolate, ring=rec["ring"], fps=24, out_fps=60)
     reading = held_fill.reading(held_fill.same_steps(out))
     low, high = BOUNDS[cut]
     assert reading["cells"] == rec["measured"]["rife-v4.25"]["cells"]
     assert low <= reading["poses"] and (high is None or reading["poses"] <= high), held_fill.said(reading)
     if cut == "pip-jump":
-        taken = sorted(r["cell"] for r in record["frames"] if "taken" not in r)
+        taken = sorted(r["cell"] for r in made if "taken" not in r)
         assert taken == rec["measured"]["rife-v4.25-torch"]["taken"]
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(5400)  # 450 to 550 runs of RIFE at 640 x 896: tens of minutes on a CPU's PyTorch
+@pytest.mark.parametrize("backend", [pytest.param("torch", marks=pytest.mark.torch_rife)])
+@pytest.mark.parametrize("cut", sorted(BOUNDS))
+def test_a_public_cut_takes_as_many_poses_with_the_default_model_as_measured(request, monkeypatch, cut, backend):
+    """The cut filled whole 24 -> 60 fps by the default model through the torch backend, as measured (`_as_measured`).
+    Through the binary the cut is filled in pieces and joined (below)."""
+    rec = _record()[cut]
+    frames = _frames(cut)
+    made = _interpolator(request, backend, monkeypatch)
+    interpolate = _reading_drags(made, frames, cut, backend)
+    out, record = held_fill.upsample(frames, interpolate, ring=rec["ring"], fps=FPS, out_fps=OUT_FPS)
+    request.node.user_properties.append(("rife_calls", made.calls))  # what the GPU lane's record of the test says
+    _as_measured(cut, out, record["frames"])
+
+
+# Through the binary each public cut is filled in pieces, each a test of its own, and joined by another (docs/release.md,
+# "혼자 도는 시험"): the cut whole is 450 to 550 runs of the binary, past the GPU lane's budget. A piece after the first
+# starts at a cell the filling starts again at: one on a frame's time, or between two frames showing one picture, is
+# that frame and asks nothing of the cell before it (`held_fill.at_times`), so the cell after it is handed the very frame
+# (`before`) it is handed in the cut filled whole, and a piece filled on its own is the cut's cells there byte for byte.
+# The cells each piece after the first starts at:
+PIECES = {"knight-walk": (20, 40), "pip-run": (20, 40), "pip-jump": (10, 62)}
+JOINED = "joined_from"  # the pytest property a test joining pieces names them by (scripts/cuda_lane.py, JOINED)
+
+
+def _times(cut: str) -> list[float]:
+    """The times of the cut's cells, as `held_fill.upsample` fills it 24 -> 60 fps."""
+    rec = _record()[cut]
+    return held_fill.times(len(rec["sha256"]), FPS, OUT_FPS, ring=rec["ring"])
+
+
+def _spans(cut: str) -> list[tuple[int, int]]:
+    """The cells of each of the cut's pieces, in order: (its first, past its last)."""
+    return list(zip((0, *PIECES[cut]), (*PIECES[cut], len(_times(cut)))))
+
+
+def _digest(im: Image.Image) -> str:
+    return hashlib.sha256(f"{im.mode} {im.size}".encode() + im.tobytes()).hexdigest()
+
+
+@pytest.fixture
+def pieces(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    """Where this run keeps its pieces, and the run's mark: the GPU lane hands both to every test it runs of a pack
+    (`scripts/cuda_lane.py`, CUDA_LANE_PIECES and CUDA_LANE_RUN), each piece and the join run alone in a process of its
+    own; a session of its own keeps them in its base temporary directory, marked by that directory."""
+    if os.environ.get("CUDA_LANE_PIECES"):
+        return Path(os.environ["CUDA_LANE_PIECES"]), os.environ["CUDA_LANE_RUN"]
+    base = tmp_path_factory.getbasetemp()
+    return base / "pieces", str(base)
+
+
+def _keep(where: Path, mark: str, test: str, cut: str, span: tuple[int, int], out: list[Image.Image], made: list[dict],
+          calls: int) -> None:
+    """A piece kept for the test joining the cut: each of its frames a PNG named by its cell of the cut, and a record of
+    the run it is of (`mark`), the test that filled it, each frame's digest, how each made cell was (its cell counted in
+    the cut)."""
+    a, b = span
+    folder = where / cut
+    folder.mkdir(parents=True, exist_ok=True)
+    for k, im in enumerate(out):
+        im.save(folder / f"{a + k:03d}.png", compress_level=1)
+    rec = {"run": mark, "test": test, "cells": [a, b], "sha256": [_digest(im) for im in out],
+           "frames": [{**m, "cell": m["cell"] + a} for m in made], "rife_calls": calls}
+    (folder / f"{a:03d}-{b:03d}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+
+def _png(path: Path) -> Image.Image:
+    with Image.open(path) as im:
+        return im.copy()
+
+
+def _joined(where: Path, mark: str, cut: str) -> tuple[list[Image.Image], list[dict], list[str]]:
+    """The cut's cells joined from its pieces as this run kept them: the frames, how each made cell was, the tests that
+    filled them. Fails where a piece of PIECES was not kept, was kept by another run, or its frames are not the ones it
+    kept."""
+    out: list[Image.Image] = []
+    made: list[dict] = []
+    tests: list[str] = []
+    spans = _spans(cut)
+    for k, (a, b) in enumerate(spans, 1):
+        name = f"piece {k} of {len(spans)} of {cut} (cells {a} to {b - 1})"
+        path = where / cut / f"{a:03d}-{b:03d}.json"
+        if not path.is_file():
+            pytest.fail(f"{name} did not run in this run: no {path}")
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        if rec.get("run") != mark:
+            pytest.fail(f"{name} was kept by another run ({rec.get('run')}), not this one ({mark})")
+        frames = [_png(where / cut / f"{c:03d}.png") for c in range(a, b)]
+        if [_digest(im) for im in frames] != rec["sha256"]:
+            pytest.fail(f"{name}: its frames are not the ones it kept")
+        out += frames
+        made += rec["frames"]
+        tests.append(rec["test"])
+    return out, made, tests
+
+
+def test_each_piece_of_a_public_cut_after_the_first_starts_at_a_cell_the_filling_starts_again_at():
+    """The pieces cover each cut's cells once, in order, and each after the first starts at a cell on a frame's time or
+    between two frames showing one picture: moved to a cell that is made, a piece would start without the frame the cut
+    whole hands the cell after, and could differ from it."""
+    assert sorted(PIECES) == sorted(BOUNDS)
+    for cut in PIECES:
+        rec, frames, at = _record()[cut], _frames(cut), _times(cut)
+        assert len(at) == rec["measured"]["rife-v4.25"]["cells"]
+        spans = _spans(cut)
+        assert [a for a, _ in spans[1:]] == [b for _, b in spans[:-1]] and all(a < b for a, b in spans)
+        same = held_fill.same_steps(frames + ([frames[0]] if rec["ring"] else []))
+        for a in PIECES[cut]:
+            assert abs(at[a] - round(at[a])) <= held_fill.SNAP or same[math.floor(at[a])], (cut, a, at[a])
+
+
+def test_a_cut_is_joined_only_from_every_piece_this_run_kept(tmp_path):
+    """A piece missing, one an earlier run kept, or one whose frames are not those it kept: the join fails, and reads no
+    earlier run's piece as this run's."""
+    cut = "pip-jump"
+    spans = _spans(cut)
+
+    def keep(where: Path, mark: str, span: tuple[int, int]) -> None:
+        a, b = span
+        out = [Image.new("RGBA", (4, 4), (a, k, 0, 255)) for k in range(b - a)]
+        _keep(where, mark, f"piece-{a}", cut, span, out, [{"cell": 1, "between": [0, 1]}], 2)
+
+    def kept(where: Path) -> Path:
+        for span in spans:
+            keep(where, "this run", span)
+        return where
+
+    out, made, tests = _joined(kept(tmp_path / "whole"), "this run", cut)
+    assert len(out) == len(_times(cut)) and [im.getpixel((0, 0))[:2] for im in out[9:11]] == [(0, 9), (10, 0)]
+    assert tests == [f"piece-{a}" for a, _ in spans] and [m["cell"] for m in made] == [a + 1 for a, _ in spans]
+    missing = kept(tmp_path / "missing")
+    (missing / cut / f"{spans[2][0]:03d}-{spans[2][1]:03d}.json").unlink()
+    with pytest.raises(pytest.fail.Exception, match="piece 3 of 3 of pip-jump \\(cells 62 to 71\\) did not run in this run"):
+        _joined(missing, "this run", cut)
+    earlier = kept(tmp_path / "earlier")
+    keep(earlier, "an earlier run", spans[1])
+    with pytest.raises(pytest.fail.Exception, match="piece 2 of 3 of pip-jump \\(cells 10 to 61\\) was kept by another run"):
+        _joined(earlier, "this run", cut)
+    changed = kept(tmp_path / "changed")
+    Image.new("RGBA", (4, 4)).save(changed / cut / "030.png")
+    with pytest.raises(pytest.fail.Exception, match="piece 2 of 3 of pip-jump \\(cells 10 to 61\\): its frames are not"):
+        _joined(changed, "this run", cut)
+
+
+PIECE_IDS = [(cut, span, f"{cut}-{k}of{len(_spans(cut))}") for cut in sorted(PIECES)
+             for k, span in enumerate(_spans(cut), 1)]
+
+
+@pytest.mark.slow
+@pytest.mark.real_rife
+@pytest.mark.timeout(2700)  # 60 to 340 runs of RIFE at 640 x 896: minutes on a GPU, tens of minutes on llvmpipe
+@pytest.mark.parametrize("cut, span", [(c, s) for c, s, _ in PIECE_IDS], ids=[i for _, _, i in PIECE_IDS])
+def test_a_piece_of_a_public_cut_is_filled_by_the_default_model_from_a_cell_the_filling_starts_again_at(
+        request, monkeypatch, pieces, cut, span):
+    """A piece's cells (PIECES) filled by the default model through the binary, as `held_fill.upsample` fills them in the
+    cut whole, kept for the test joining the cut. A piece after the first starts at a cell that is a frame of the cut,
+    made by nothing: the frame the cell after it is handed (`before`) is that frame, as in the cut filled whole."""
+    rec, frames = _record()[cut], _frames(cut)
+    made = _interpolator(request, "ncnn", monkeypatch)
+    a, b = span
+    out, record = held_fill.at_times(frames, _reading_drags(made, frames, cut, "ncnn"), _times(cut)[a:b],
+                                     ring=rec["ring"], spacing=FPS / OUT_FPS)
+    request.node.user_properties.append(("rife_calls", made.calls))  # what the GPU lane's record of the test says
+    if a:
+        first = record["source_frames"][0]
+        assert first is not None and all(m["cell"] for m in record["frames"]), (
+            f"cell {a} of {cut} was made, not a frame of the cut: the filling does not start again there")
+        assert _digest(out[0]) == _digest(frames[first])
+    _keep(*pieces, request.node.nodeid, cut, span, out, record["frames"], made.calls)
+
+
+@pytest.mark.slow
+@pytest.mark.real_rife
+@pytest.mark.parametrize("cut", sorted(PIECES))
+def test_a_public_cut_joined_from_its_pieces_takes_as_many_poses_with_the_default_model_as_measured(request, pieces,
+                                                                                                    cut):
+    """The cut filled 24 -> 60 fps by the default model through the binary, joined from the pieces this run kept, as
+    measured (`_as_measured`); each piece after the first starts at a cell that is a frame of the cut, made by nothing."""
+    out, made, tests = _joined(*pieces, cut)
+    request.node.user_properties.append((JOINED, json.dumps(tests)))  # the GPU lane runs this after every piece named
+    frames = {_digest(im) for im in _frames(cut)}
+    for a in PIECES[cut]:
+        assert all(m["cell"] != a for m in made) and _digest(out[a]) in frames, (cut, a)
+    _as_measured(cut, out, made)
 
 
 def _band(a: Image.Image, b: Image.Image) -> tuple[int, int]:
@@ -147,8 +358,15 @@ def _feet_kept(frame: Image.Image, a: Image.Image, b: Image.Image, top: int) -> 
     return min(kept, default=None)
 
 
+def _drag_read(made: np.ndarray, a: Image.Image, b: Image.Image) -> dict[str, float | None]:
+    """The least kept share the feet windows read of `made`, its feet band dragged 2 px sideways (h2) and 2 px up (v2)."""
+    top, bottom = _band(a, b)
+    return {kind: _feet_kept(Image.fromarray(_dragged(made, top, bottom, dx, dy)), a, b, top)
+            for kind, dx, dy in (("h2", 2, 0), ("v2", 0, -2))}
+
+
 @pytest.mark.slow
-@pytest.mark.timeout(3600)  # 88 and 91 frames, two runs each, at 640 x 896
+@pytest.mark.timeout(3600)  # 88 and 91 frames, two runs each, at 640 x 896 (fewer where the cut's test made them)
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("cut", ["knight-walk", "pip-jump"])
 def test_the_default_model_s_frame_dragged_off_still_feet_is_caught_wherever_rife_v4_6_s_was(request, monkeypatch, cut,
@@ -156,19 +374,20 @@ def test_the_default_model_s_frame_dragged_off_still_feet_is_caught_wherever_rif
     """Each recorded key — a planted pair whose feet stand still (their feet bands' solid pixels overlapping 0.9 and over)
     and a t either model made there — made by the default model, its feet band dragged 2 px sideways (h2) and 2 px up
     (v2): every key whose rife-v4.6 frame the feet windows caught (kept under `held_fill.STILL_KEPT_MIN`) is caught for
-    this one too."""
+    this one too. A frame the cut's test made at a key while filling the cut is read there (DRAG_READ), not made again."""
     rec = _record()[cut]
     frames = _frames(cut)
     interpolate = _interpolator(request, backend, monkeypatch)
     caught: dict[str, set[str]] = {"h2": set(), "v2": set()}
     for key in rec["drag"]["keys"]:
-        i, j, t = key.split("-")
-        a, b = frames[int(i)], frames[int(j)]
-        made = np.asarray(interpolate(a, b, float(t)))
-        top, bottom = _band(a, b)
-        for kind, dx, dy in (("h2", 2, 0), ("v2", 0, -2)):
-            kept = _feet_kept(Image.fromarray(_dragged(made, top, bottom, dx, dy)), a, b, top)
+        read = DRAG_READ.get((cut, backend, key))
+        if read is None:
+            i, j, t = key.split("-")
+            a, b = frames[int(i)], frames[int(j)]
+            read = _drag_read(np.asarray(interpolate(a, b, float(t))), a, b)
+        for kind, kept in read.items():
             if kept is not None and kept < held_fill.STILL_KEPT_MIN:
                 caught[kind].add(key)
+    request.node.user_properties.append(("rife_calls", interpolate.calls))  # what the GPU lane's record of the test says
     for kind, wanted in rec["drag"]["caught_by_rife_v4_6"].items():
         assert not set(wanted) - caught[kind], (kind, sorted(set(wanted) - caught[kind]))
