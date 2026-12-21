@@ -32,8 +32,8 @@ from typing import Any, Callable
 from PIL import Image
 
 from sprite_gen.spec.runio import atomic_write_text
-from sprite_gen.gen.base import (PROVIDER_GROK, CodexUnavailableAsk, ask_codex_unavailable, child_asked,
-                                 codex_unavailable_question, run_logged)
+from sprite_gen.gen.base import (PROVIDER_GROK, CodexUnavailableAsk, ask_codex_unavailable, asked_again, asked_why,
+                                 child_asked, run_logged)
 from sprite_gen.gen.video import VIDEO_PROVIDERS, clip_provider
 from sprite_gen.gen.chroma import KEY_BACKGROUND_TEXT
 from sprite_gen.gen.facing import FACINGS, validate as validate_facing
@@ -912,7 +912,7 @@ def run_item(
     except CodexUnavailableAsk as exc:
         result["ok"] = False
         result["asked"] = exc.question
-        result["error"] = f"the mid-step start still was not drawn: codex cannot run here ({exc.question['reason']})"
+        result["error"] = f"the mid-step start still was not drawn: {asked_why(exc.question)}"
     except SystemExit as exc:
         result["ok"] = False
         result["error"] = str(exc)
@@ -1370,8 +1370,7 @@ def run_set(
                  for st, a in aligned.items() for item, foot in a.get("feet_unused", {}).items()]
     # A start still `gen` asked about instead of drawing (codex cannot run, and the choice is to ask): the set ends
     # with that question, the way to answer it named as this verb's own flag, once every other item has ended.
-    asked = next((codex_unavailable_question(r["asked"]["cause"], r["asked"]["reason"], flag="--still-provider")
-                  for r in results if r.get("asked")), None)
+    asked = next((asked_again(r["asked"], flag="--still-provider") for r in results if r.get("asked")), None)
     payload = {"kind": "sprite-gen-video-set-report", "root": str(root), "states": states, "facing": facing, "facing_fix": facing_fix, "directions": list(bases), **({"handed": [vars(h) for h in handed]} if handed else {}), **({"body_plan": [vars(b) for b in body_plan]} if body_plan else {}), **({"play": play} if play else {}), **({"motion": motion} if motion else {}), "body_height": body_height, "ok": sum(1 for r in results if r.get("ok")), "failed": failed, "warnings": warnings, **({"asked": asked} if asked else {}), "items": results, "cycle_align": aligned}
     atomic_write_text(root / "set.report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     print(table)
@@ -1459,7 +1458,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--start-gap", type=float, default=START_GAP_SECONDS, help="seconds between clip request starts")
     parser.add_argument("--shape", choices=canvas_mod.SHAPES, help="force one canvas shape for every state (e.g. wide for a costume or arms that leave a 1:1 frame; square keeps a side walk or run square whatever room its still leaves)")
     parser.add_argument("--anchor", choices=tuple(a for a in loop_mod.ANCHOR_MODES if a != ANCHOR_MOTION), default=None, help="default: motion-auto for a walk or run whose loop is searched, none for every other state; motion-auto: automatic regions, local period and XY correction (walk/run only); feet: remove in-canvas drift")
-    parser.add_argument("--spill", choices=frames_mod.SPILL_MODES, default="auto", help="auto: judge key reflections from each item's canvas still (default); small / full: force")
+    parser.add_argument("--spill", choices=frames_mod.SPILL_MODES, default="auto", help="auto: judge key reflections from each item's canvas still (default); small / full: force; reference: take off a background-colour cast the video model laid over the character, against the canvas still (docs/video-pipeline.md 3a)")
     parser.add_argument("--fit", choices=canvas_mod.FITS, default="state", help="state: each state's room for the motion (default); tight: no room, the subject fills the frame and a motion that leaves it is clipped (use with --body-height at a low --resolution)")
     parser.add_argument("--body-height", type=int, default=None, help="scale every state's loop so the standing height is this many px (video-loop --body-height): one value for the whole set keeps the character the same size across states")
     parser.add_argument("--decontam", choices=frames_mod.DECONTAM_MODES, default=frames_mod.DECONTAM_DEFAULT, help="passed to video-frames: auto (default) re-explains key-tinted edges with the subject's own colours where it applies; palette demands it; off keeps the matte as it is")

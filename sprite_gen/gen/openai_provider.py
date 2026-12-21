@@ -32,6 +32,7 @@ import base64
 import binascii
 import io
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -39,30 +40,38 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps
 
 from . import address, refusal, retry
 from .xai import NO_ANSWER, error_body, read_whole, time_left
 from .base import (
+    CAUSE_LOGIN,
+    CAUSE_USAGE,
     GEN_TIMEOUT_SECONDS,
     PROVIDER_OPENAI,
     QUALITIES,
     TRANSPARENCY_NATIVE,
     GenRequest,
+    ProviderCannotRun,
     ProviderRun,
     announce_api_billing,
     env_api_key,
     publish_png,
+    ratio_sides,
+    read_reference,
 )
 
 AUTH_ENV = "OPENAI_API_KEY"
 AUTH_SOURCE_API_KEY = AUTH_ENV
 
-DEFAULT_MODEL = "gpt-image-2.5-flare"
+# The model OpenAI's image-generation guide names for new integrations ("For new integrations, use GPT-Image-2.6
+# Sunburst or Flare"; its model page is marked Latest, 2026-12-18), at the same price per token as 2.5 Flare, and
+# without 2.5's "resolutions above 2560x1440 are experimental". Until 2026-12-18 this was gpt-image-2.5-flare.
+DEFAULT_MODEL = "gpt-image-2.6-flare"
 # The documented default is `auto` (the model picks the effort). It is sent
 # explicitly so the billed level is always visible in the request and the report.
 DEFAULT_QUALITY = "auto"
-# gpt-image-2.5 accepts the whole shared vocabulary.
+# gpt-image-2.5 and 2.6 accept the whole shared vocabulary.
 SUPPORTED_QUALITIES = QUALITIES
 # "For GPT image models, you can provide up to 16 images." (images/edits `images`)
 MAX_REFS = 16
@@ -90,6 +99,15 @@ SIZES = {
     "1:3": "512x1536",
 }
 DEFAULT_SIZE = SIZES["1:1"]
+# `--size`: an exact `WIDTHxHEIGHT` (image-generation guide and Images API reference, 2026-12-18: "Width and
+# height must be multiples of 16, the aspect ratio must be between 1:3 and 3:1, and neither edge may exceed 3840
+# pixels. The total pixel count must be between 655,360 and 8,294,400 (4K)." — for generations and edits alike).
+# 3840x2160 is the largest landscape size. "For GPT-Image-2.5, resolutions above 2560x1440 are experimental."
+SIZE_MULTIPLE = 16
+SIZE_MAX_EDGE = 3840
+SIZE_MAX_RATIO = 3
+SIZE_MIN_PIXELS = 655_360
+SIZE_MAX_PIXELS = 8_294_400
 
 _REFERENCE_MIMES = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
 
@@ -113,11 +131,12 @@ def resolve_credential(env: dict[str, str] | None = None) -> str:
                       also=". This provider never falls back to the codex ChatGPT login.")
     if key:
         return key
-    raise SystemExit(
+    raise ProviderCannotRun(
         f"openai-gen: no OpenAI credential — {AUTH_ENV} is not set.\n"
         f"  export {AUTH_ENV}=<your OpenAI API key> (platform.openai.com/api-keys). "
         "This provider never falls back to the codex ChatGPT login, which needs an "
-        "interactive browser sign-in that a container does not have."
+        "interactive browser sign-in that a container does not have.",
+        cause=CAUSE_LOGIN, said=f"{AUTH_ENV} is not set",
     )
 
 
@@ -128,16 +147,39 @@ def _reference(path: Path, index: int) -> tuple[str, str, bytes]:
     their data, and a name carrying a quote or a newline would forge the part
     header it is written into.
     """
-    try:
-        data = path.read_bytes()
-        with Image.open(io.BytesIO(data)) as source:
-            source.load()
-            mime = Image.MIME.get(source.format)
-        if mime not in _REFERENCE_MIMES:
-            raise ValueError("reference must be PNG, JPEG or WebP")
-    except (OSError, ValueError, UnidentifiedImageError) as exc:
-        raise SystemExit(f"openai-gen: invalid reference image {path}") from exc
+    mime, data = read_reference(path, label="openai-gen")
     return f"image-{index}.{_REFERENCE_MIMES[mime]}", mime, data
+
+
+def check_size(size: str, aspect_ratio: str | None = None) -> tuple[int, int]:
+    """`size` (`WIDTHxHEIGHT`) as (width, height), or refuse it offline, before anything is paid for: a size outside
+    the documented limits, or one whose shape is not the `aspect_ratio` also given."""
+    sides = re.fullmatch(r"([0-9]+)x([0-9]+)", size.lower()) if isinstance(size, str) else None
+    if sides is None:
+        raise SystemExit(f"openai-gen: size {size!r} is not WIDTHxHEIGHT in pixels, e.g. 3840x2160")
+    width, height = int(sides[1]), int(sides[2])
+    problems = []
+    if width <= 0 or height <= 0 or width % SIZE_MULTIPLE or height % SIZE_MULTIPLE:
+        problems.append(f"both sides must be positive multiples of {SIZE_MULTIPLE}")
+    if max(width, height) > SIZE_MAX_EDGE:
+        problems.append(f"no side may exceed {SIZE_MAX_EDGE}")
+    if width > 0 and height > 0 and max(width, height) > SIZE_MAX_RATIO * min(width, height):
+        problems.append(f"the ratio must lie within 1:{SIZE_MAX_RATIO} and {SIZE_MAX_RATIO}:1")
+    if not SIZE_MIN_PIXELS <= width * height <= SIZE_MAX_PIXELS:
+        problems.append(f"the pixels must number {SIZE_MIN_PIXELS:,} to {SIZE_MAX_PIXELS:,} "
+                        f"(this is {max(width * height, 0):,})")
+    if problems:
+        raise SystemExit(f"openai-gen: size {size!r} is not a gpt-image size: " + "; ".join(problems))
+    try:
+        ratio = ratio_sides(aspect_ratio)
+    except ValueError:
+        raise SystemExit(f"openai-gen: aspect ratio {aspect_ratio!r} is not W:H") from None
+    if ratio is not None:
+        ratio_w, ratio_h = ratio
+        if width * ratio_h != height * ratio_w:
+            raise SystemExit(f"openai-gen: size {size!r} is not aspect ratio {aspect_ratio!r}; "
+                             "give one of them, or two that agree")
+    return width, height
 
 
 def _fields(request: GenRequest) -> dict[str, str]:
@@ -150,20 +192,23 @@ def _fields(request: GenRequest) -> dict[str, str]:
         raise SystemExit("openai-gen: empty prompt")
     if len(request.refs) > MAX_REFS:
         raise SystemExit(f"openai-gen: at most {MAX_REFS} reference images are supported")
-    # `size` here comes from --aspect-ratio (SIZES); gpt-image has no long-edge
-    # preset, so an asked-for resolution is refused instead of being dropped from
+    # `size` here comes from --size, else from --aspect-ratio (SIZES); gpt-image has no
+    # tier preset, so an asked-for resolution is refused instead of being dropped from
     # a body the caller is about to pay for (No Silent Fallback).
     if request.resolution is not None:
         raise SystemExit(
             f"openai-gen: resolution {request.resolution!r} is grok Imagine's vocabulary; "
-            "a gpt-image size comes from --aspect-ratio"
+            "a gpt-image size comes from --size or --aspect-ratio"
         )
     quality = request.quality or DEFAULT_QUALITY
     if quality not in SUPPORTED_QUALITIES:
         raise SystemExit(
             f"openai-gen: unsupported quality {quality!r}; expected one of {', '.join(SUPPORTED_QUALITIES)}"
         )
-    if request.aspect_ratio is None:
+    if request.size is not None:
+        width, height = check_size(request.size, request.aspect_ratio)
+        size = f"{width}x{height}"
+    elif request.aspect_ratio is None:
         size = DEFAULT_SIZE
     elif request.aspect_ratio in SIZES:
         size = SIZES[request.aspect_ratio]
@@ -189,11 +234,24 @@ def _json_request(fields: dict[str, str]) -> tuple[bytes, str]:
     return json.dumps(body).encode("utf-8"), "application/json"
 
 
-def _multipart_request(fields: dict[str, str], refs: list[Path]) -> tuple[bytes, str]:
+def alpha_mask(mask: Path) -> bytes:
+    """`GenRequest.mask` in the form images/edits takes: a PNG of the same size whose fully transparent pixels are
+    where the first image is to be edited ("fully transparent areas (e.g. where alpha is zero) indicate where `image`
+    should be edited", openai-python `ImageEditParams.mask`, 2026-12-21)."""
+    with Image.open(mask) as image:
+        kept = ImageOps.invert(image.convert("L"))
+    sent = Image.merge("RGBA", (*(Image.new("L", kept.size),) * 3, kept))
+    buffer = io.BytesIO()
+    sent.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _multipart_request(fields: dict[str, str], refs: list[Path], mask: Path | None = None) -> tuple[bytes, str]:
     """Encode the edits request; `/v1/images/edits` takes multipart, not JSON.
 
     Reference images go in as repeated `image[]` parts, in the order they were
-    given, because the model reads them positionally.
+    given, because the model reads them positionally; the mask (`alpha_mask`)
+    applies to the first.
     """
     boundary = "----sprite-gen-" + uuid.uuid4().hex
     marker = f"--{boundary}\r\n".encode("utf-8")
@@ -202,11 +260,13 @@ def _multipart_request(fields: dict[str, str], refs: list[Path]) -> tuple[bytes,
         chunks.append(marker)
         chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
         chunks.append(value.encode("utf-8") + b"\r\n")
-    for index, ref in enumerate(refs):
-        filename, mime, data = _reference(ref, index)
+    files = [("image[]", *_reference(ref, index)) for index, ref in enumerate(refs)]
+    if mask is not None:
+        files.append(("mask", "mask.png", "image/png", alpha_mask(mask)))
+    for name, filename, mime, data in files:
         chunks.append(marker)
         chunks.append(
-            f'Content-Disposition: form-data; name="image[]"; filename="{filename}"\r\n'
+            f'Content-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
             f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
         )
         chunks.append(data + b"\r\n")
@@ -283,7 +343,8 @@ def _publish_image(item: dict, path: Path) -> None:
 
 class OpenAIProvider:
     name = PROVIDER_OPENAI
-    # `background: transparent` returns a real alpha channel on gpt-image-2.5.
+    # `background: transparent` returns a real alpha channel on gpt-image-2.5 and 2.6 (Images API reference:
+    # "use a supported model such as GPT Image 2.6 Sunburst or Flare").
     transparency = TRANSPARENCY_NATIVE
 
     def inspect_facing(self, path: Path, workdir: Path) -> tuple[str, dict]:
@@ -308,7 +369,7 @@ class OpenAIProvider:
         refs = [Path(ref) for ref in request.refs]
         if refs:
             endpoint = "/images/edits"
-            data, content_type = _multipart_request(fields, refs)
+            data, content_type = _multipart_request(fields, refs, request.mask)
         else:
             endpoint = "/images/generations"
             data, content_type = _json_request(fields)
@@ -330,10 +391,11 @@ class OpenAIProvider:
                 f"check the key's value and that its project may call {fields['model']}{refusal.said(reply, token)}"
             )
         if refused is not None:
-            raise SystemExit(
-                f"openai-gen: {refused.reason('image request failed')} (HTTP {status}){refused.suffix()}; "
-                f"{retry.tail(asks)}{refusal.said(reply, token)}"
-            )
+            line = (f"openai-gen: {refused.reason('image request failed')} (HTTP {status}){refused.suffix()}; "
+                    f"{retry.tail(asks)}{refusal.said(reply, token)}")
+            if status == 429 and retry.act_first(address.OPENAI, reply):  # the key's credit or limit is used up
+                raise ProviderCannotRun(line, cause=CAUSE_USAGE, said=f"HTTP {status}{refused.suffix()}")
+            raise SystemExit(line)
         items = reply.get("data") if isinstance(reply, dict) else None
         if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
             raise SystemExit("openai-gen: expected exactly one image in the response; nothing published")
