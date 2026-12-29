@@ -17,6 +17,7 @@ import base64
 import io
 import json
 import os
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -414,7 +415,7 @@ def test_a_clip_left_unfinished_names_the_home_of_the_account_it_is_on(tmp_path,
     grok.spent, grok.poll = {"default"}, (200, {"status": "pending"})
     with pytest.raises(video.GenerationUnfinished) as left:
         _clip(tmp_path, poll_timeout=0.01, sleep=lambda _: None)
-    assert f"`GROK_HOME={grok.homes['account-b']} sprite-gen video-resume --request-id req-1 " in str(left.value)
+    assert f"`GROK_HOME={shlex.quote(str(grok.homes['account-b']))} sprite-gen video-resume --request-id req-1 " in str(left.value)
 
 
 def test_a_grok_home_the_user_named_is_used_as_it_is_and_never_moved(tmp_path, grok, monkeypatch):
@@ -438,7 +439,7 @@ def test_an_account_of_the_pool_with_no_login_is_never_a_reason_to_bill_the_key(
     (grok.homes["account-b"] / "auth.json").unlink()
     with pytest.raises(base.ProviderCannotRun, match="account account-b, which has no grok login") as refused:
         _picture(tmp_path)
-    assert f"`GROK_HOME={grok.homes['account-b']} grok login`" in str(refused.value) and grok.sent == []
+    assert f"`GROK_HOME={shlex.quote(str(grok.homes['account-b']))} grok login`" in str(refused.value) and grok.sent == []
     # Grok's own home with no login is a machine that never signed in: the key, as before.
     grok.call_home = grok.answer("default")
     (grok.homes["default"] / "auth.json").unlink()
@@ -450,4 +451,4 @@ def test_an_expired_login_of_the_pools_account_is_refreshed_in_its_own_home(tmp_
     grok.sign_in("account-b", "2001-01-01T00:00:00Z")
     with pytest.raises(base.ProviderCannotRun, match="expired") as refused:
         _picture(tmp_path)
-    assert f"`GROK_HOME={grok.homes['account-b']} {xai.GROK_REFRESH_COMMAND}`" in str(refused.value)
+    assert f"`GROK_HOME={shlex.quote(str(grok.homes['account-b']))} {xai.GROK_REFRESH_COMMAND}`" in str(refused.value)
